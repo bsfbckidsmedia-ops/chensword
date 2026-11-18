@@ -1,0 +1,7 @@
+.env
+*.db
+__pycache__/
+*.pyc
+chens_sword_deploy.zip
+_check_cmds.py
+venv/

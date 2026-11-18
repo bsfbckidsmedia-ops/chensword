@@ -1,0 +1,15 @@
+[Unit]
+Description=Chen's Sword Discord Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/chens_sword
+ExecStart=/opt/chens_sword/venv/bin/python -u main.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
