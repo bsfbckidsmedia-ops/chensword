@@ -1,0 +1,60 @@
+# Chen's Sword
+
+Discord bot for the Angel Hoppous community — slash commands, VRChat group tracking, AI chat, and cross-server announcement relay. Runs 24/7 on a Google Cloud e2-micro VM via systemd.
+
+## Commands
+
+| Command | Access | Purpose |
+|---|---|---|
+| `/setup-alerts` | admin + roster | Map VC alert channel (currently unused) |
+| `/analytics-summary` | roster | Server member/voice stats from SQLite |
+| `/dm-user` | admin + roster | DM a member |
+| `/broadcast-role` | admin + roster | Post announcement embed to a channel, relays to webhook if configured |
+| `/set-relay` / `/remove-relay` | admin + roster | Forward announcements to another server's webhook |
+| `/authorize-user` / `/deauthorize-user` / `/authorized-list` | admin | Manage command access roster |
+| `/true` / `/false` | admin + roster | Toggle runtime features (`background-sync`, `vrc-sync`) |
+| `/shutdown` | admin + roster | Power down the bot |
+| `/vrc-members` | roster | Live VRChat group roster with status |
+| `/vrc-find` | roster | Look up a member's engagement metrics from DB |
+| `/ask` | roster | Gemini AI chat (per-user memory, `reset:true` clears) |
+
+## Stack
+
+- `discord.py` 2.7 + `app_commands` (slash commands)
+- SQLite (`chens_sword.db`) — members, analytics, authorized roster, settings, VRChat roster
+- VRChat API — group roster sync (hourly), TOTP auto-auth
+- Google Gemini API — `/ask` chat
+- systemd service (`chens_sword.service`) — auto-restart
+
+## Configuration (`.env`, never committed)
+
+```
+DISCORD_TOKEN=...
+VRCHAT_USERNAME=...
+VRCHAT_PASSWORD=...
+VRCHAT_GROUP_ID=grp_...
+VRCHAT_AUTH_COOKIE=...      # session cookie (auto-refreshed)
+VRCHAT_TFA_COOKIE=...       # 2FA token (~30 day expiry, auto-renewed via TOTP)
+VRCHAT_TOTP_SECRET=...      # base32 secret for auto 2FA
+GEMINI_API_KEY=...
+GEMINI_MODEL=gemini-3.5-flash
+```
+
+## Updating the VM
+
+```bash
+cd /opt/chens_sword
+git fetch origin && git reset --hard origin/main   # or unzip a deploy package
+./venv/bin/pip install -r requirements.txt          # if deps changed
+sudo systemctl restart chens_sword
+sudo journalctl -u chens_sword -f                   # verify startup + command sync
+```
+
+New/changed slash commands require `FORCE_SYNC_COMMANDS = True` in `main.py` for one restart (syncs instantly per-guild), then set back to `False`.
+
+## VRChat 2FA re-pairing (rare — only if TOTP secret is lost)
+
+```bash
+py _vrc_pair3.py          # triggers email OTP
+py _vrc_pair3.py <code>   # prints fresh cookies for .env
+```
