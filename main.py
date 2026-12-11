@@ -16,14 +16,28 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 VRCHAT_USERNAME = os.getenv("VRCHAT_USERNAME")
 VRCHAT_PASSWORD = os.getenv("VRCHAT_PASSWORD")
-VRCHAT_GROUP_ID = os.getenv("VRCHAT_GROUP_ID")
+VRCHAT_TOTP_SECRET = os.getenv("VRCHAT_TOTP_SECRET")
+BOT_NAME = os.getenv("BOT_NAME", "Chen's Sword")
+DB_FILE = os.getenv("DB_FILE", "chens_sword.db")
+
+def _load_vrchat_groups():
+    """Configured VRChat groups: VRCHAT_GROUP_ID (+_NAME), VRCHAT_GROUP_ID_2/3 (+_NAME_2/3)."""
+    groups = []
+    gid = os.getenv("VRCHAT_GROUP_ID")
+    if gid:
+        groups.append({"id": gid, "name": os.getenv("VRCHAT_GROUP_NAME", "Angel Hoppous")})
+    for i in (2, 3):
+        gid = os.getenv(f"VRCHAT_GROUP_ID_{i}")
+        if gid:
+            groups.append({"id": gid, "name": os.getenv(f"VRCHAT_GROUP_NAME_{i}", f"VRChat Group {i}")})
+    return groups
+
+VRCHAT_GROUPS = _load_vrchat_groups()
+VRCHAT_GROUP_ID = VRCHAT_GROUPS[0]["id"] if VRCHAT_GROUPS else None  # primary group (bans, legacy refs)
 VRCHAT_AUTH_COOKIE = os.getenv("VRCHAT_AUTH_COOKIE")
 VRCHAT_TFA_COOKIE = os.getenv("VRCHAT_TFA_COOKIE")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
-VRCHAT_TOTP_SECRET = os.getenv("VRCHAT_TOTP_SECRET")
-BOT_NAME = os.getenv("BOT_NAME", "Chen's Sword")
-DB_FILE = os.getenv("DB_FILE", "chens_sword.db")
 
 # FORCE_SYNC_COMMANDS: Set to True ONLY when you add new commands or alter descriptions.
 # Leave as False during normal reboots to prevent Discord API rate-limiting blocks.
@@ -99,10 +113,19 @@ def init_db():
         )
     ''')
     
-    # 7. VRChat group roster history
+    # 7. VRChat group roster history (multi-group: keyed by group_id + user_id)
+    vrc_tables = {row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "vrc_members" in vrc_tables:
+        vrc_existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(vrc_members)")}
+        if "group_id" not in vrc_existing_cols:
+            # Pre-multi-group schema (user_id PRIMARY KEY) — preserve rows under the primary group
+            cursor.execute("ALTER TABLE vrc_members RENAME TO vrc_members_pre_group")
+            vrc_tables.discard("vrc_members")
+            vrc_tables.add("vrc_members_pre_group")
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS vrc_members (
-            user_id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
             display_name TEXT,
             status TEXT,
             first_seen TEXT,
@@ -111,9 +134,21 @@ def init_db():
             vrc_joined_at TEXT,
             last_post_read_at TEXT,
             subscribed_announcements INTEGER DEFAULT 0,
-            subscribed_events INTEGER DEFAULT 0
+            subscribed_events INTEGER DEFAULT 0,
+            PRIMARY KEY (group_id, user_id)
         )
     ''')
+    if "vrc_members_pre_group" in vrc_tables:
+        primary_gid = VRCHAT_GROUPS[0]["id"] if VRCHAT_GROUPS else ""
+        cursor.execute('''
+            INSERT INTO vrc_members (group_id, user_id, display_name, status, first_seen, last_synced,
+                                     is_member, vrc_joined_at, last_post_read_at,
+                                     subscribed_announcements, subscribed_events)
+            SELECT ?, user_id, display_name, status, first_seen, last_synced, is_member,
+                   vrc_joined_at, last_post_read_at, subscribed_announcements, subscribed_events
+            FROM vrc_members_pre_group
+        ''', (primary_gid,))
+        cursor.execute("DROP TABLE vrc_members_pre_group")
     # 8. Moderation ban ledger (Discord + VRChat, timed bans)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS bans (
@@ -404,9 +439,10 @@ async def _vrchat_reauth(session: aiohttp.ClientSession) -> dict:
     _save_vrchat_cookies(cookies)
     return cookies
 
-async def fetch_vrchat_group_members():
-    """Return list of {name, status} for every member of the configured VRChat group."""
-    if not VRCHAT_GROUP_ID or not _vrchat_cookies():
+async def fetch_vrchat_group_members(group_id: str = None):
+    """Return list of {name, status} for every member of a VRChat group."""
+    group_id = group_id or VRCHAT_GROUP_ID
+    if not group_id or not _vrchat_cookies():
         raise RuntimeError("VRChat session not paired — set VRCHAT_AUTH_COOKIE (and VRCHAT_TFA_COOKIE) in .env, or VRCHAT_TOTP_SECRET for auto-auth.")
     cookies = _vrchat_cookies()
     members = []
@@ -415,7 +451,7 @@ async def fetch_vrchat_group_members():
     async with aiohttp.ClientSession() as session:
         while True:
             async with session.get(
-                f"{VRCHAT_API}/groups/{VRCHAT_GROUP_ID}/members",
+                f"{VRCHAT_API}/groups/{group_id}/members",
                 params={"n": 100, "offset": offset},
                 cookies=cookies,
                 headers={"User-Agent": VRCHAT_UA},
@@ -452,12 +488,13 @@ async def fetch_vrchat_group_members():
             offset += 100
     return members
 
-async def fetch_vrchat_self_id() -> str:
+async def fetch_vrchat_self_id(group_id: str = None) -> str:
     """Return the VRChat user ID of the authenticated account (excluded from member lists)."""
+    group_id = group_id or VRCHAT_GROUP_ID
     cookies = _vrchat_cookies()
     async with aiohttp.ClientSession() as session:
         async with session.get(
-            f"{VRCHAT_API}/groups/{VRCHAT_GROUP_ID}",
+            f"{VRCHAT_API}/groups/{group_id}",
             cookies=cookies,
             headers={"User-Agent": VRCHAT_UA},
         ) as r:
@@ -470,7 +507,7 @@ async def fetch_vrchat_self_id() -> str:
 async def _vrchat_write(method: str, path: str, json_body: dict = None):
     """Authenticated VRChat write request with one automatic re-auth retry on 401.
     Returns (status_code, response_text)."""
-    if not VRCHAT_GROUP_ID or not _vrchat_cookies():
+    if not _vrchat_cookies():
         raise RuntimeError("VRChat session not configured.")
     cookies = _vrchat_cookies()
     async with aiohttp.ClientSession() as session:
@@ -487,10 +524,11 @@ async def _vrchat_write(method: str, path: str, json_body: dict = None):
                 return r.status, await r.text()
     return 0, "request failed"
 
-async def vrchat_ban_user(vrc_user_id: str):
-    """Ban a user from the configured VRChat group. Returns (ok, detail)."""
+async def vrchat_ban_user(vrc_user_id: str, group_id: str = None):
+    """Ban a user from a VRChat group. Returns (ok, detail)."""
+    group_id = group_id or VRCHAT_GROUP_ID
     status, body = await _vrchat_write(
-        "POST", f"/groups/{VRCHAT_GROUP_ID}/bans", {"userId": vrc_user_id}
+        "POST", f"/groups/{group_id}/bans", {"userId": vrc_user_id}
     )
     if status == 200:
         return True, "banned from VRChat group"
@@ -498,10 +536,11 @@ async def vrchat_ban_user(vrc_user_id: str):
         return True, "already banned in VRChat"
     return False, f"VRChat ban failed ({status}): {body[:200]}"
 
-async def vrchat_unban_user(vrc_user_id: str):
+async def vrchat_unban_user(vrc_user_id: str, group_id: str = None):
     """Remove a VRChat group ban. Returns (ok, detail)."""
+    group_id = group_id or VRCHAT_GROUP_ID
     status, body = await _vrchat_write(
-        "DELETE", f"/groups/{VRCHAT_GROUP_ID}/bans/{vrc_user_id}"
+        "DELETE", f"/groups/{group_id}/bans/{vrc_user_id}"
     )
     if status == 200:
         return True, "unbanned from VRChat group"
@@ -531,24 +570,24 @@ async def gemini_ask(question: str, history: list) -> str:
 
 
 # ----------------- VRCHAT ROSTER SYNC -----------------
-def sync_vrc_members_to_db(members: list, self_id: str = ""):
+def sync_vrc_members_to_db(members: list, self_id: str = "", group_id: str = ""):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
     # The API never returns the caller — don't mark our own account as having left
     if self_id:
-        cursor.execute('UPDATE vrc_members SET is_member = 0 WHERE user_id != ?', (self_id,))
-        cursor.execute('UPDATE vrc_members SET is_member = 1 WHERE user_id = ?', (self_id,))
+        cursor.execute('UPDATE vrc_members SET is_member = 0 WHERE group_id = ? AND user_id != ?', (group_id, self_id))
+        cursor.execute('UPDATE vrc_members SET is_member = 1 WHERE group_id = ? AND user_id = ?', (group_id, self_id))
     else:
-        cursor.execute('UPDATE vrc_members SET is_member = 0')
+        cursor.execute('UPDATE vrc_members SET is_member = 0 WHERE group_id = ?', (group_id,))
     for m in members:
         if not m.get("id"):
             continue
         cursor.execute('''
-            INSERT INTO vrc_members (user_id, display_name, status, first_seen, last_synced, is_member,
+            INSERT INTO vrc_members (group_id, user_id, display_name, status, first_seen, last_synced, is_member,
                                      vrc_joined_at, last_post_read_at, subscribed_announcements, subscribed_events)
-            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+            ON CONFLICT(group_id, user_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 status = excluded.status,
                 last_synced = excluded.last_synced,
@@ -557,7 +596,7 @@ def sync_vrc_members_to_db(members: list, self_id: str = ""):
                 last_post_read_at = excluded.last_post_read_at,
                 subscribed_announcements = excluded.subscribed_announcements,
                 subscribed_events = excluded.subscribed_events
-        ''', (m["id"], m["name"], m["status"], now, now,
+        ''', (group_id, m["id"], m["name"], m["status"], now, now,
               m.get("vrc_joined_at"), m.get("last_post_read_at"),
               int(m.get("sub_announce", False)), int(m.get("sub_events", False))))
     conn.commit()
@@ -685,13 +724,16 @@ class ChensSword(discord.Client):
     async def vrc_roster_sync(self):
         if get_setting("vrc_sync", "true") != "true":
             return
-        try:
-            members = await fetch_vrchat_group_members()
-            self_id = await fetch_vrchat_self_id()
-            sync_vrc_members_to_db(members, self_id)
-            print(f"VRChat roster synced: {len(members)} members cached to database.")
-        except Exception as e:
-            print(f"VRChat roster sync failed: {e}")
+        if not VRCHAT_GROUPS:
+            return
+        for group in VRCHAT_GROUPS:
+            try:
+                members = await fetch_vrchat_group_members(group["id"])
+                self_id = await fetch_vrchat_self_id(group["id"])
+                sync_vrc_members_to_db(members, self_id, group["id"])
+                print(f"VRChat roster synced [{group['name']}]: {len(members)} members cached to database.")
+            except Exception as e:
+                print(f"VRChat roster sync failed [{group['name']}]: {e}")
 
     # --- BAN EXPIRY SWEEP (Discord unban + VRChat unban) ---
     @tasks.loop(minutes=15)
@@ -712,11 +754,12 @@ class ChensSword(discord.Client):
                 except Exception as e:
                     print(f"Discord unban failed for {discord_id} in {guild.name}: {e}")
             if ban.get("vrc_user_id"):
-                try:
-                    ok, detail = await vrchat_unban_user(ban["vrc_user_id"])
-                    print(f"VRChat unban for {ban.get('vrc_name') or ban['vrc_user_id']}: {detail}")
-                except Exception as e:
-                    print(f"VRChat unban error for {ban['vrc_user_id']}: {e}")
+                for g in VRCHAT_GROUPS:
+                    try:
+                        ok, detail = await vrchat_unban_user(ban["vrc_user_id"], g["id"])
+                        print(f"VRChat unban [{g['name']}] for {ban.get('vrc_name') or ban['vrc_user_id']}: {detail}")
+                    except Exception as e:
+                        print(f"VRChat unban error [{g['name']}] for {ban['vrc_user_id']}: {e}")
             deactivate_ban(ban["id"])
             print(f"Ban #{ban['id']} expired — {ban.get('discord_name')} ({discord_id}) released.")
 
@@ -756,34 +799,59 @@ async def analytics_summary(interaction: discord.Interaction):
     
     await interaction.response.send_message(embed=embed)
 
-def search_vrc_members(query: str, limit: int = 10):
+def search_vrc_members(query: str, limit: int = 10, group_id: str = None):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute('''
-        SELECT user_id, display_name, status, first_seen, last_synced, is_member,
+    sql = '''
+        SELECT group_id, user_id, display_name, status, first_seen, last_synced, is_member,
                vrc_joined_at, last_post_read_at, subscribed_announcements, subscribed_events
         FROM vrc_members
         WHERE display_name LIKE ?
-        ORDER BY is_member DESC, display_name
-        LIMIT ?
-    ''', (f"%{query}%", limit))
+    '''
+    params = [f"%{query}%"]
+    if group_id:
+        sql += " AND group_id = ?"
+        params.append(group_id)
+    sql += " ORDER BY is_member DESC, display_name LIMIT ?"
+    params.append(limit)
+    cursor.execute(sql, params)
     rows = cursor.fetchall()
     conn.close()
     return rows
 
 
+def _vrc_group_name(group_id: str) -> str:
+    for g in VRCHAT_GROUPS:
+        if g["id"] == group_id:
+            return g["name"]
+    return "VRChat Group"
+
+_VRC_GROUP_CHOICES = [
+    app_commands.Choice(name=g["name"], value=g["id"]) for g in VRCHAT_GROUPS
+]
+
+def _maybe_group_choices(func):
+    """Apply group dropdown choices only when VRChat groups are configured."""
+    if _VRC_GROUP_CHOICES:
+        return app_commands.choices(group=_VRC_GROUP_CHOICES)(func)
+    return func
+
 # ----------------- VRCHAT GROUP ROSTER -----------------
-@bot.tree.command(name="vrc-members", description="View the current roster of the linked VRChat group, with live online status.")
+@bot.tree.command(name="vrc-members", description="View the current roster of a linked VRChat group, with live online status.")
 @authorized_only()
-async def vrc_members(interaction: discord.Interaction):
+@app_commands.describe(group="Which VRChat group to view")
+@_maybe_group_choices
+async def vrc_members(interaction: discord.Interaction, group: str = None):
     await interaction.response.defer(ephemeral=True)
+    group_id = group or (VRCHAT_GROUPS[0]["id"] if VRCHAT_GROUPS else None)
+    group_name = _vrc_group_name(group_id)
     try:
-        members = await fetch_vrchat_group_members()
+        members = await fetch_vrchat_group_members(group_id)
     except Exception as e:
         await interaction.followup.send(f"⚠️ VRChat API error: {e}", ephemeral=True)
         return
     if not members:
-        await interaction.followup.send("🕶️ No members found in the configured VRChat group.", ephemeral=True)
+        await interaction.followup.send(f"🕶️ No members found in **{group_name}**.", ephemeral=True)
         return
 
     online = [m for m in members if m["status"] != "offline"]
@@ -807,7 +875,7 @@ async def vrc_members(interaction: discord.Interaction):
         description = description[:4000] + "\n... (list truncated)"
 
     embed = discord.Embed(
-        title="🕶️ VRChat Group Roster",
+        title=f"🕶️ {group_name} — VRChat Roster",
         description=description,
         color=discord.Color.dark_purple(),
     )
@@ -818,10 +886,11 @@ async def vrc_members(interaction: discord.Interaction):
 
 @bot.tree.command(name="vrc-find", description="Look up a VRChat group member and view their engagement metrics.")
 @authorized_only()
-@app_commands.describe(member="Name or partial name to search for")
-async def vrc_find(interaction: discord.Interaction, member: str):
+@app_commands.describe(member="Name or partial name to search for", group="Limit search to one group (blank = all groups)")
+@_maybe_group_choices
+async def vrc_find(interaction: discord.Interaction, member: str, group: str = None):
     await interaction.response.defer(ephemeral=True)
-    rows = search_vrc_members(member.strip())
+    rows = search_vrc_members(member.strip(), group_id=group or None)
     if not rows:
         await interaction.followup.send(f"🔍 No VRChat group member matching **{member}** found in the database yet. The roster syncs hourly — try again shortly.", ephemeral=True)
         return
@@ -830,9 +899,10 @@ async def vrc_find(interaction: discord.Interaction, member: str):
         return value[:10] if value else "Unknown"
 
     for row in rows[:5]:
-        (user_id, name, status, first_seen, last_synced, is_member,
+        (group_id, user_id, name, status, first_seen, last_synced, is_member,
          vrc_joined, last_read, sub_ann, sub_evt) = row
         embed = discord.Embed(title=f"🕶️ {name}", color=discord.Color.dark_purple())
+        embed.add_field(name="👥 Group", value=_vrc_group_name(group_id), inline=True)
         embed.add_field(name="🆔 VRChat ID", value=f"`{user_id}`", inline=False)
         embed.add_field(name="📡 Status", value=status or "unknown", inline=True)
         embed.add_field(name="👥 Roster", value="Active member" if is_member else "No longer in roster", inline=True)
@@ -1070,13 +1140,14 @@ class BanReasonModal(discord.ui.Modal, title="Ban Reason"):
         except Exception as e:
             results.append(f"❌ Discord ban error: {e}")
 
-        # 2. VRChat group ban
+        # 2. VRChat group ban (all configured groups)
         if vrc_user_id:
-            try:
-                ok, detail = await vrchat_ban_user(vrc_user_id)
-                results.append(f"{'✅' if ok else '❌'} VRChat: {detail}")
-            except Exception as e:
-                results.append(f"❌ VRChat ban error: {e}")
+            for g in VRCHAT_GROUPS:
+                try:
+                    ok, detail = await vrchat_ban_user(vrc_user_id, g["id"])
+                    results.append(f"{'✅' if ok else '❌'} VRChat ({g['name']}): {detail}")
+                except Exception as e:
+                    results.append(f"❌ VRChat ban error ({g['name']}): {e}")
         else:
             results.append("➖ VRChat ban skipped — no matching roster member found")
 
@@ -1149,11 +1220,12 @@ async def unban_member(interaction: discord.Interaction, member: discord.User):
         results.append(f"❌ Discord unban error: {e}")
 
     if ban.get("vrc_user_id"):
-        try:
-            ok, detail = await vrchat_unban_user(ban["vrc_user_id"])
-            results.append(f"{'✅' if ok else '❌'} VRChat: {detail}")
-        except Exception as e:
-            results.append(f"❌ VRChat unban error: {e}")
+        for g in VRCHAT_GROUPS:
+            try:
+                ok, detail = await vrchat_unban_user(ban["vrc_user_id"], g["id"])
+                results.append(f"{'✅' if ok else '❌'} VRChat ({g['name']}): {detail}")
+            except Exception as e:
+                results.append(f"❌ VRChat unban error ({g['name']}): {e}")
 
     deactivate_ban(ban["id"])
     embed = discord.Embed(

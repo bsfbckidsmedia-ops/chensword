@@ -14,8 +14,8 @@ Discord bot for the Angel Hoppous community — slash commands, VRChat group tra
 | `/authorize-user` / `/deauthorize-user` / `/authorized-list` | admin | Manage command access roster |
 | `/true` / `/false` | admin + roster | Toggle runtime features (`background-sync`, `vrc-sync`) |
 | `/shutdown` | admin + roster | Power down the bot |
-| `/vrc-members` | roster | Live VRChat group roster with status |
-| `/vrc-find` | roster | Look up a member's engagement metrics from DB |
+| `/vrc-members` | roster | Live VRChat group roster with status (group picker when multiple configured) |
+| `/vrc-find` | roster | Look up a member's engagement metrics from DB (optional group filter) |
 | `/ask` | roster | Gemini AI chat (per-user memory, `reset:true` clears) |
 | `/ban` | ban perm + roster | Ban member from Discord server AND VRChat group; modal for reason, 5–30 day presets, auto-expiry |
 | `/unban` | ban perm + roster | Lift an active ban early (Discord + VRChat) |
@@ -47,6 +47,10 @@ DISCORD_TOKEN=...
 VRCHAT_USERNAME=...
 VRCHAT_PASSWORD=...
 VRCHAT_GROUP_ID=grp_...
+VRCHAT_GROUP_NAME=Angel Hoppous   # optional display name
+VRCHAT_GROUP_ID_2=grp_...         # optional second group
+VRCHAT_GROUP_NAME_2=The Hoppou of the Stars
+VRCHAT_GROUP_ID_3=grp_...         # optional third group
 VRCHAT_AUTH_COOKIE=...      # session cookie (auto-refreshed)
 VRCHAT_TFA_COOKIE=...       # 2FA token (~30 day expiry, auto-renewed via TOTP)
 VRCHAT_TOTP_SECRET=...      # base32 secret for auto 2FA
