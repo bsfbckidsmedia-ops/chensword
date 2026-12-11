@@ -22,8 +22,8 @@ VRCHAT_TFA_COOKIE = os.getenv("VRCHAT_TFA_COOKIE")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 VRCHAT_TOTP_SECRET = os.getenv("VRCHAT_TOTP_SECRET")
-
-DB_FILE = "chens_sword.db"
+BOT_NAME = os.getenv("BOT_NAME", "Chen's Sword")
+DB_FILE = os.getenv("DB_FILE", "chens_sword.db")
 
 # FORCE_SYNC_COMMANDS: Set to True ONLY when you add new commands or alter descriptions.
 # Leave as False during normal reboots to prevent Discord API rate-limiting blocks.
@@ -112,6 +112,21 @@ def init_db():
             last_post_read_at TEXT,
             subscribed_announcements INTEGER DEFAULT 0,
             subscribed_events INTEGER DEFAULT 0
+        )
+    ''')
+    # 8. Moderation ban ledger (Discord + VRChat, timed bans)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS bans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            discord_id TEXT,
+            discord_name TEXT,
+            vrc_user_id TEXT,
+            vrc_name TEXT,
+            reason TEXT,
+            banned_by TEXT,
+            banned_at INTEGER,
+            expires_at INTEGER,
+            active INTEGER DEFAULT 1
         )
     ''')
     # Migrate older vrc_members tables missing engagement columns
@@ -228,6 +243,89 @@ def get_authorized_users():
     return [int(r[0]) for r in rows]
 
 
+# ----------------- MODERATION BANS -----------------
+def is_banned(discord_id) -> bool:
+    """True if the user has an active, unexpired ban record."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT 1 FROM bans
+        WHERE discord_id = ? AND active = 1 AND expires_at > ?
+        LIMIT 1
+    ''', (str(discord_id), int(datetime.now(timezone.utc).timestamp())))
+    row = cursor.fetchone()
+    conn.close()
+    return row is not None
+
+def add_ban(discord_id: str, discord_name: str, reason: str, banned_by: str,
+            days: int, vrc_user_id: str = "", vrc_name: str = "") -> int:
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    now = int(datetime.now(timezone.utc).timestamp())
+    cursor.execute('''
+        INSERT INTO bans (discord_id, discord_name, vrc_user_id, vrc_name, reason,
+                          banned_by, banned_at, expires_at, active)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+    ''', (str(discord_id), discord_name, vrc_user_id, vrc_name, reason,
+          str(banned_by), now, now + days * 86400))
+    ban_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return ban_id
+
+def get_active_bans():
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM bans WHERE active = 1 ORDER BY expires_at')
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+def get_ban_by_discord_id(discord_id) -> dict | None:
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM bans WHERE discord_id = ? AND active = 1 ORDER BY id DESC LIMIT 1',
+                   (str(discord_id),))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+    keys = ["id", "discord_id", "discord_name", "vrc_user_id", "vrc_name",
+            "reason", "banned_by", "banned_at", "expires_at", "active"]
+    return dict(zip(keys, row))
+
+def get_expired_bans():
+    now = int(datetime.now(timezone.utc).timestamp())
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM bans WHERE active = 1 AND expires_at <= ?', (now,))
+    rows = cursor.fetchall()
+    conn.close()
+    keys = ["id", "discord_id", "discord_name", "vrc_user_id", "vrc_name",
+            "reason", "banned_by", "banned_at", "expires_at", "active"]
+    return [dict(zip(keys, r)) for r in rows]
+
+def deactivate_ban(ban_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('UPDATE bans SET active = 0 WHERE id = ?', (ban_id,))
+    conn.commit()
+    conn.close()
+
+def find_vrc_member_by_name(query: str):
+    """Best-effort match of a Discord display name against the VRChat roster cache."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT user_id, display_name FROM vrc_members
+        WHERE is_member = 1 AND (display_name LIKE ? OR display_name = ?)
+        ORDER BY display_name LIMIT 5
+    ''', (f"%{query}%", query))
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+
 # ----------------- ANNOUNCEMENT RELAY -----------------
 def set_relay_webhook(guild_id: int, webhook_url: str):
     conn = sqlite3.connect(DB_FILE)
@@ -251,7 +349,7 @@ def get_relay_webhook_url(guild_id: int):
 
 # ----------------- VRCHAT API -----------------
 VRCHAT_API = "https://api.vrchat.cloud/api/1"
-VRCHAT_UA = "ChensSword/1.0 (Discord bot; contact: server admin)"
+VRCHAT_UA = f"{BOT_NAME.replace(chr(39), '').replace(' ', '')}/1.0 (Discord bot; contact: server admin)"
 
 def _vrchat_cookies() -> dict:
     """Return session cookies — env vars take priority, DB is the persistent fallback."""
@@ -369,9 +467,50 @@ async def fetch_vrchat_self_id() -> str:
             return (data.get("myMember") or {}).get("userId") or ""
 
 
+async def _vrchat_write(method: str, path: str, json_body: dict = None):
+    """Authenticated VRChat write request with one automatic re-auth retry on 401.
+    Returns (status_code, response_text)."""
+    if not VRCHAT_GROUP_ID or not _vrchat_cookies():
+        raise RuntimeError("VRChat session not configured.")
+    cookies = _vrchat_cookies()
+    async with aiohttp.ClientSession() as session:
+        for attempt in range(2):
+            headers = {"User-Agent": VRCHAT_UA}
+            kwargs = {"cookies": cookies, "headers": headers}
+            if json_body is not None:
+                kwargs["json"] = json_body
+                headers["Content-Type"] = "application/json"
+            async with session.request(method, f"{VRCHAT_API}{path}", **kwargs) as r:
+                if r.status == 401 and attempt == 0:
+                    cookies = await _vrchat_reauth(session)
+                    continue
+                return r.status, await r.text()
+    return 0, "request failed"
+
+async def vrchat_ban_user(vrc_user_id: str):
+    """Ban a user from the configured VRChat group. Returns (ok, detail)."""
+    status, body = await _vrchat_write(
+        "POST", f"/groups/{VRCHAT_GROUP_ID}/bans", {"userId": vrc_user_id}
+    )
+    if status == 200:
+        return True, "banned from VRChat group"
+    if status == 400 and "already banned" in body.lower():
+        return True, "already banned in VRChat"
+    return False, f"VRChat ban failed ({status}): {body[:200]}"
+
+async def vrchat_unban_user(vrc_user_id: str):
+    """Remove a VRChat group ban. Returns (ok, detail)."""
+    status, body = await _vrchat_write(
+        "DELETE", f"/groups/{VRCHAT_GROUP_ID}/bans/{vrc_user_id}"
+    )
+    if status == 200:
+        return True, "unbanned from VRChat group"
+    return False, f"VRChat unban failed ({status}): {body[:200]}"
+
+
 # ----------------- GEMINI AI -----------------
 _gemini_histories = {}  # (guild_id, channel_id, user_id) -> list of content turns
-GEMINI_SYSTEM_PROMPT = "You are Chen's Sword, an AI assistant embedded in the Hoppous Discord community server. Be concise, friendly, and helpful. Keep answers under 1500 characters when possible."
+GEMINI_SYSTEM_PROMPT = f"You are {BOT_NAME}, an AI assistant embedded in the Hoppous Discord community server. Be concise, friendly, and helpful. Keep answers under 1500 characters when possible."
 
 async def gemini_ask(question: str, history: list) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
@@ -461,14 +600,22 @@ class ChensSword(discord.Client):
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
 
+        async def _interaction_gate(interaction: discord.Interaction) -> bool:
+            if interaction.user and is_banned(interaction.user.id):
+                raise app_commands.CheckFailure("banned")
+            return True
+        self.tree.interaction_check = _interaction_gate
+
     async def on_ready(self):
         init_db()
-        print(f"Chen's Sword is active! Connected to Discord as: {self.user}")
-        
+        print(f"{BOT_NAME} is active! Connected to Discord as: {self.user}")
+
         if not self.auto_sync_discord_roster.is_running():
             self.auto_sync_discord_roster.start()
         if not self.vrc_roster_sync.is_running():
             self.vrc_roster_sync.start()
+        if not self.ban_expiry_sweep.is_running():
+            self.ban_expiry_sweep.start()
         
         # Optimized Command Synchronization Check
         if FORCE_SYNC_COMMANDS:
@@ -494,7 +641,7 @@ class ChensSword(discord.Client):
     async def auto_sync_discord_roster(self):
         if get_setting("background_sync", "true") != "true":
             return
-        print("Chen's Sword is performing an automatic sync and logging analytics...")
+        print(f"{BOT_NAME} is performing an automatic sync and logging analytics...")
         try:
             for guild in self.guilds:
                 sync_count = 0
@@ -546,6 +693,33 @@ class ChensSword(discord.Client):
         except Exception as e:
             print(f"VRChat roster sync failed: {e}")
 
+    # --- BAN EXPIRY SWEEP (Discord unban + VRChat unban) ---
+    @tasks.loop(minutes=15)
+    async def ban_expiry_sweep(self):
+        try:
+            expired = get_expired_bans()
+        except Exception as e:
+            print(f"Ban sweep query failed: {e}")
+            return
+        for ban in expired:
+            discord_id = ban["discord_id"]
+            for guild in self.guilds:
+                try:
+                    await guild.unban(discord.Object(id=int(discord_id)),
+                                      reason=f"{BOT_NAME} ban duration expired")
+                except (discord.NotFound, discord.Forbidden):
+                    pass
+                except Exception as e:
+                    print(f"Discord unban failed for {discord_id} in {guild.name}: {e}")
+            if ban.get("vrc_user_id"):
+                try:
+                    ok, detail = await vrchat_unban_user(ban["vrc_user_id"])
+                    print(f"VRChat unban for {ban.get('vrc_name') or ban['vrc_user_id']}: {detail}")
+                except Exception as e:
+                    print(f"VRChat unban error for {ban['vrc_user_id']}: {e}")
+            deactivate_ban(ban["id"])
+            print(f"Ban #{ban['id']} expired — {ban.get('discord_name')} ({discord_id}) released.")
+
 bot = ChensSword()
 
 # ----------------- ACCESS CONTROL -----------------
@@ -555,7 +729,7 @@ def authorized_only():
     return app_commands.check(predicate)
 
 # ----------------- ADMIN COMMANDS (CONFIG & MANAGEMENT) -----------------
-@bot.tree.command(name="setup-alerts", description="Set the text channel where Chen's Sword pings VC joins.")
+@bot.tree.command(name="setup-alerts", description=f"Set the text channel where {BOT_NAME} pings VC joins.")
 @app_commands.checks.has_permissions(manage_guild=True)
 @authorized_only()
 async def setup_alerts(interaction: discord.Interaction, channel: discord.TextChannel):
@@ -674,7 +848,7 @@ async def vrc_find(interaction: discord.Interaction, member: str):
         await interaction.followup.send(f"ℹ️ {len(rows) - 5} more match(es) found — try a more specific name.", ephemeral=True)
 
 # ----------------- GEMINI CHAT COMMAND -----------------
-@bot.tree.command(name="ask", description="Ask Chen's Sword AI anything (remembers the conversation per user).")
+@bot.tree.command(name="ask", description=f"Ask {BOT_NAME} AI anything (remembers the conversation per user).")
 @authorized_only()
 @app_commands.describe(question="Your question or message", reset="Set true to clear this conversation's memory")
 async def ask(interaction: discord.Interaction, question: str, reset: bool = False):
@@ -700,18 +874,18 @@ async def ask(interaction: discord.Interaction, question: str, reset: bool = Fal
     if len(answer) > 1900:
         answer = answer[:1900] + "…"
     embed = discord.Embed(description=answer, color=discord.Color.dark_green())
-    embed.set_author(name=f"Chen's Sword AI — {interaction.user.display_name}")
+    embed.set_author(name=f"{BOT_NAME} AI — {interaction.user.display_name}")
     embed.set_footer(text="Context resets on bot restart • /ask reset:true to clear memory")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 # ----------------- BROADCAST & PERSONALIZED MESSAGE CORE -----------------
-@bot.tree.command(name="dm-user", description="Transmit a direct messaging notice to a member via Chen's Sword.")
+@bot.tree.command(name="dm-user", description=f"Transmit a direct messaging notice to a member via {BOT_NAME}.")
 @app_commands.checks.has_permissions(administrator=True)
 @authorized_only()
 async def dm_user(interaction: discord.Interaction, target: discord.Member, message: str):
     await interaction.response.defer(ephemeral=True)
     try:
-        embed = discord.Embed(title="⚔️ Notification from Chen's Sword", description=message, color=discord.Color.gold())
+        embed = discord.Embed(title=f"⚔️ Notification from {BOT_NAME}", description=message, color=discord.Color.gold())
         embed.set_footer(text=f"Sent from the leadership of {interaction.guild.name}")
         await target.send(embed=embed)
         await interaction.followup.send(f"✅ Secure transmission sent successfully to {target.mention}.", ephemeral=True)
@@ -725,7 +899,7 @@ async def dm_user(interaction: discord.Interaction, target: discord.Member, mess
 @authorized_only()
 async def broadcast_role(interaction: discord.Interaction, role: discord.Role, channel: discord.TextChannel, message: str):
     embed = discord.Embed(title=f"📢 Broadcast Update: {interaction.guild.name}", description=message, color=discord.Color.red())
-    embed.set_footer(text=f"Automated dispatch via Chen's Sword Core • Targeted role: {role.name}")
+    embed.set_footer(text=f"Automated dispatch via {BOT_NAME} Core • Targeted role: {role.name}")
     try:
         await channel.send(content=role.mention, embed=embed)
         # Relay the announcement to the configured cross-server webhook (no pings, bot stays out of that server)
@@ -741,18 +915,18 @@ async def broadcast_role(interaction: discord.Interaction, role: discord.Role, c
             ephemeral=True
         )
     except discord.Forbidden:
-        await interaction.response.send_message(f"❌ Chen's Sword lacks permission to post in {channel.mention}.", ephemeral=True)
+        await interaction.response.send_message(f"❌ {BOT_NAME} lacks permission to post in {channel.mention}.", ephemeral=True)
     except Exception as e:
         await interaction.response.send_message(f"⚠️ Transmission error: {e}", ephemeral=True)
 
 # ----------------- AUTHORIZED ROSTER MANAGEMENT -----------------
-@bot.tree.command(name="authorize-user", description="Grant a member access to Chen's Sword commands.")
+@bot.tree.command(name="authorize-user", description=f"Grant a member access to {BOT_NAME} commands.")
 @app_commands.checks.has_permissions(administrator=True)
 async def authorize_user(interaction: discord.Interaction, target: discord.Member):
     add_authorized_user(target.id)
-    await interaction.response.send_message(f"🗡️ **{target.display_name}** has been granted access to Chen's Sword commands.", ephemeral=True)
+    await interaction.response.send_message(f"🗡️ **{target.display_name}** has been granted access to {BOT_NAME} commands.", ephemeral=True)
 
-@bot.tree.command(name="deauthorize-user", description="Revoke a member's access to Chen's Sword commands.")
+@bot.tree.command(name="deauthorize-user", description=f"Revoke a member's access to {BOT_NAME} commands.")
 @app_commands.checks.has_permissions(administrator=True)
 async def deauthorize_user(interaction: discord.Interaction, target: discord.Member):
     if remove_authorized_user(target.id):
@@ -807,7 +981,7 @@ _FEATURE_CHOICES = [
     for key, (_, label) in TOGGLEABLE_SETTINGS.items()
 ]
 
-@bot.tree.command(name="true", description="Enable a Chen's Sword runtime feature.")
+@bot.tree.command(name="true", description=f"Enable a {BOT_NAME} runtime feature.")
 @app_commands.checks.has_permissions(administrator=True)
 @authorized_only()
 @app_commands.describe(feature="Feature to enable")
@@ -817,7 +991,7 @@ async def enable_feature(interaction: discord.Interaction, feature: str):
     set_setting(db_key, "true")
     await interaction.response.send_message(f"🟢 **{label}** enabled.", ephemeral=True)
 
-@bot.tree.command(name="false", description="Disable a Chen's Sword runtime feature.")
+@bot.tree.command(name="false", description=f"Disable a {BOT_NAME} runtime feature.")
 @app_commands.checks.has_permissions(administrator=True)
 @authorized_only()
 @app_commands.describe(feature="Feature to disable")
@@ -828,13 +1002,167 @@ async def disable_feature(interaction: discord.Interaction, feature: str):
     await interaction.response.send_message(f"🔴 **{label}** disabled.", ephemeral=True)
 
 # ----------------- SYSTEM CONTROL -----------------
-@bot.tree.command(name="shutdown", description="Power down Chen's Sword Core.")
+@bot.tree.command(name="shutdown", description=f"Power down {BOT_NAME} Core.")
 @app_commands.checks.has_permissions(administrator=True)
 @authorized_only()
 async def shutdown(interaction: discord.Interaction):
-    await interaction.response.send_message("🗡️ Powering down Chen's Sword Core. Goodbye!", ephemeral=True)
+    await interaction.response.send_message(f"🗡️ Powering down {BOT_NAME} Core. Goodbye!", ephemeral=True)
     await asyncio.sleep(1)
     await bot.close()
+
+# ----------------- MODERATION COMMANDS -----------------
+BAN_DURATION_CHOICES = [
+    app_commands.Choice(name=f"{d} days", value=d) for d in (5, 10, 15, 20, 25, 30)
+]
+
+class BanReasonModal(discord.ui.Modal, title="Ban Reason"):
+    reason = discord.ui.TextInput(
+        label="Why is this user being banned?",
+        style=discord.TextStyle.long,
+        placeholder="e.g. harassment in VC, spam, ToS violation...",
+        max_length=500,
+        required=True,
+    )
+
+    def __init__(self, target_id: int, target_name: str, days: int, vrc_name: str,
+                 banned_by_id: int, banned_by_name: str):
+        super().__init__()
+        self.target_id = target_id
+        self.target_name = target_name
+        self.days = days
+        self.vrc_name = vrc_name
+        self.banned_by_id = banned_by_id
+        self.banned_by_name = banned_by_name
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        reason = str(self.reason)
+        expires_at = int(datetime.now(timezone.utc).timestamp()) + self.days * 86400
+        expires_str = datetime.fromtimestamp(expires_at, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+
+        # Resolve VRChat identity: explicit name first, else fuzzy-match the Discord name
+        vrc_user_id, vrc_display = "", ""
+        queries = [self.vrc_name] if self.vrc_name else [self.target_name]
+        for q in queries:
+            if not q:
+                continue
+            matches = find_vrc_member_by_name(q)
+            exact = [m for m in matches if m[1].lower() == q.lower()]
+            pick = exact[0] if exact else (matches[0] if len(matches) == 1 else None)
+            if pick:
+                vrc_user_id, vrc_display = pick
+                break
+
+        results = []
+
+        # 1. Discord server ban
+        try:
+            await interaction.guild.ban(
+                discord.Object(id=self.target_id),
+                reason=f"[{BOT_NAME}] {reason} ({self.days} days)",
+                delete_message_seconds=86400,
+            )
+            results.append("✅ Discord server ban")
+        except discord.Forbidden:
+            results.append("❌ Discord ban failed — bot lacks Ban Members permission")
+        except discord.NotFound:
+            results.append("⚠️ Discord ban skipped — user not found / already gone")
+        except Exception as e:
+            results.append(f"❌ Discord ban error: {e}")
+
+        # 2. VRChat group ban
+        if vrc_user_id:
+            try:
+                ok, detail = await vrchat_ban_user(vrc_user_id)
+                results.append(f"{'✅' if ok else '❌'} VRChat: {detail}")
+            except Exception as e:
+                results.append(f"❌ VRChat ban error: {e}")
+        else:
+            results.append("➖ VRChat ban skipped — no matching roster member found")
+
+        # 3. Record in ban ledger
+        add_ban(
+            discord_id=self.target_id,
+            discord_name=self.target_name,
+            reason=reason,
+            banned_by=self.banned_by_name,
+            days=self.days,
+            vrc_user_id=vrc_user_id,
+            vrc_name=vrc_display,
+        )
+
+        embed = discord.Embed(
+            title=f"🔨 {self.target_name} banned for {self.days} days",
+            description="\n".join(results),
+            color=discord.Color.dark_red(),
+        )
+        embed.add_field(name="📋 Reason", value=reason, inline=False)
+        embed.add_field(name="⏳ Expires", value=expires_str, inline=True)
+        embed.add_field(name="🛡️ Issued by", value=self.banned_by_name, inline=True)
+        if vrc_display:
+            embed.add_field(name="🕶️ VRChat", value=f"{vrc_display} (`{vrc_user_id}`)", inline=False)
+        embed.set_footer(text=f"{BOT_NAME} moderation • /unban for early release")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+@bot.tree.command(name="ban", description=f"Ban a member from this server and the VRChat group for a set duration.")
+@app_commands.checks.has_permissions(ban_members=True)
+@authorized_only()
+@app_commands.describe(
+    member="Member to ban",
+    duration="How long the ban lasts",
+    vrc_name="VRChat display name (auto-matched from Discord name if blank)",
+)
+@app_commands.choices(duration=BAN_DURATION_CHOICES)
+async def ban_member(interaction: discord.Interaction, member: discord.Member, duration: int, vrc_name: str = ""):
+    await interaction.response.send_modal(
+        BanReasonModal(
+            target_id=member.id,
+            target_name=member.display_name,
+            days=duration,
+            vrc_name=vrc_name.strip(),
+            banned_by_id=interaction.user.id,
+            banned_by_name=interaction.user.display_name,
+        )
+    )
+
+@bot.tree.command(name="unban", description=f"Lift an active {BOT_NAME} ban early (Discord + VRChat).")
+@app_commands.checks.has_permissions(ban_members=True)
+@authorized_only()
+@app_commands.describe(member="Banned user to release")
+async def unban_member(interaction: discord.Interaction, member: discord.User):
+    await interaction.response.defer(ephemeral=True)
+    ban = get_ban_by_discord_id(member.id)
+    if not ban:
+        await interaction.followup.send(f"❌ No active {BOT_NAME} ban found for **{member}**.", ephemeral=True)
+        return
+
+    results = []
+    try:
+        for guild in interaction.client.guilds:
+            await guild.unban(member, reason=f"[{BOT_NAME}] manual unban by {interaction.user.display_name}")
+        results.append("✅ Discord unban")
+    except discord.NotFound:
+        results.append("⚠️ Discord: user was not banned (already released)")
+    except discord.Forbidden:
+        results.append("❌ Discord unban failed — bot lacks Ban Members permission")
+    except Exception as e:
+        results.append(f"❌ Discord unban error: {e}")
+
+    if ban.get("vrc_user_id"):
+        try:
+            ok, detail = await vrchat_unban_user(ban["vrc_user_id"])
+            results.append(f"{'✅' if ok else '❌'} VRChat: {detail}")
+        except Exception as e:
+            results.append(f"❌ VRChat unban error: {e}")
+
+    deactivate_ban(ban["id"])
+    embed = discord.Embed(
+        title=f"🕊️ {member} unbanned",
+        description="\n".join(results),
+        color=discord.Color.green(),
+    )
+    embed.add_field(name="📋 Original reason", value=ban["reason"], inline=False)
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 # ----------------- APP COMMAND ERROR HANDLER -----------------
 @bot.tree.error
@@ -842,7 +1170,10 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     if isinstance(error, app_commands.MissingPermissions):
         msg = "❌ Command locked: You lack the security clearance required to authorize this command."
     elif isinstance(error, app_commands.CheckFailure):
-        msg = "⛔ Access denied: your signature is not on Chen's Sword's authorized roster."
+        if interaction.user and is_banned(interaction.user.id):
+            msg = f"⛔ Access denied: you are currently banned from {BOT_NAME}."
+        else:
+            msg = f"⛔ Access denied: your signature is not on {BOT_NAME}'s authorized roster."
     else:
         print(f"Unhandled app command error: {error}")
         msg = f"⚠️ Command execution error: {error}"

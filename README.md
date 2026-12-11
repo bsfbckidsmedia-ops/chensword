@@ -17,6 +17,20 @@ Discord bot for the Angel Hoppous community — slash commands, VRChat group tra
 | `/vrc-members` | roster | Live VRChat group roster with status |
 | `/vrc-find` | roster | Look up a member's engagement metrics from DB |
 | `/ask` | roster | Gemini AI chat (per-user memory, `reset:true` clears) |
+| `/ban` | ban perm + roster | Ban member from Discord server AND VRChat group; modal for reason, 5–30 day presets, auto-expiry |
+| `/unban` | ban perm + roster | Lift an active ban early (Discord + VRChat) |
+
+## Running a second instance (e.g. "Omega")
+
+Same codebase — differentiate via env vars:
+
+```
+BOT_NAME=Omega
+DB_FILE=omega.db
+DISCORD_TOKEN=<omega bot token>
+```
+
+Deploy as a second directory (`/opt/omega`) + second systemd service with its own `.env` and database. VRChat/Gemini credentials can be shared. Banned users are blocked from all commands via `tree.interaction_check`; expired bans auto-release Discord + VRChat every 15 min.
 
 ## Stack
 
@@ -38,6 +52,8 @@ VRCHAT_TFA_COOKIE=...       # 2FA token (~30 day expiry, auto-renewed via TOTP)
 VRCHAT_TOTP_SECRET=...      # base32 secret for auto 2FA
 GEMINI_API_KEY=...
 GEMINI_MODEL=gemini-3.5-flash
+BOT_NAME=Chen's Sword        # optional, shown in embeds/commands
+DB_FILE=chens_sword.db       # optional, for multi-instance deployments
 ```
 
 ## Updating the VM
