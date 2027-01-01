@@ -1496,7 +1496,7 @@ async def infractions_list(interaction: discord.Interaction):
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="ban", description=f"Ban a member from this server and the VRChat group. Duration auto-recommended from infraction severity; staff choose final duration.")
+@bot.tree.command(name="ban", description=f"Ban a member (Discord + VRChat). Duration auto-recommended from infractions.")
 @app_commands.checks.has_permissions(ban_members=True)
 @authorized_only()
 @app_commands.describe(
