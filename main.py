@@ -293,16 +293,18 @@ def is_banned(discord_id) -> bool:
     return row is not None
 
 def add_ban(discord_id: str, discord_name: str, reason: str, banned_by: str,
-            days: int, vrc_user_id: str = "", vrc_name: str = "") -> int:
+            days: int | None, vrc_user_id: str = "", vrc_name: str = "") -> int:
+    """days=None records a permanent ban (expires_at sentinel far in the future)."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     now = int(datetime.now(timezone.utc).timestamp())
+    expires_at = PERMANENT_TS if days is None else now + days * 86400
     cursor.execute('''
         INSERT INTO bans (discord_id, discord_name, vrc_user_id, vrc_name, reason,
                           banned_by, banned_at, expires_at, active)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
     ''', (str(discord_id), discord_name, vrc_user_id, vrc_name, reason,
-          str(banned_by), now, now + days * 86400))
+          str(banned_by), now, expires_at))
     ban_id = cursor.lastrowid
     conn.commit()
     conn.close()
@@ -1081,34 +1083,135 @@ async def shutdown(interaction: discord.Interaction):
     await bot.close()
 
 # ----------------- MODERATION COMMANDS -----------------
+# Duration keys -> days (None = permanent)
+BAN_DURATION_DAYS = {"7": 7, "14": 14, "21": 21, "30": 30, "60": 60, "90": 90, "perm": None}
+BAN_DURATION_LABELS = {
+    "7": "1 week", "14": "2 weeks", "21": "3 weeks", "30": "1 month",
+    "60": "2 months", "90": "3 months", "perm": "Permanent",
+}
 BAN_DURATION_CHOICES = [
-    app_commands.Choice(name=f"{d} days", value=d) for d in (5, 10, 15, 20, 25, 30)
+    app_commands.Choice(name="Auto — determined by infraction codes", value="auto"),
+    *[app_commands.Choice(name=lbl, value=k) for k, lbl in BAN_DURATION_LABELS.items()],
 ]
+PERMANENT_TS = 253402300799  # 9999-12-31 — sentinel so permanent bans never hit the expiry sweep
 
-class BanReasonModal(discord.ui.Modal, title="Ban Reason"):
-    reason = discord.ui.TextInput(
-        label="Why is this user being banned?",
-        style=discord.TextStyle.long,
-        placeholder="e.g. harassment in VC, spam, ToS violation...",
-        max_length=500,
+# Ruleset: infraction code -> (label, duration_key)
+# Auto-ban duration = highest-severity (longest) duration among matched codes.
+INFRACTIONS = {
+    "01": ("General harassing of guests", "21"),
+    "02": ("Non PG-13 acts in public world", "60"),
+    "03": ("Offensive avatars", "21"),
+    "04": ("LGBT+ Hate/Discrimination", "90"),
+    "05": ("Racism", "90"),
+    "06": ("Threatening or engaging in Doxing activities", "perm"),
+    "07": ("Impersonating a staff member", "60"),
+    "08": ("Threatening crashing events", "60"),
+    "09": ("Engaging in a crashing activity/being part of it", "60"),
+    "10": ("Threatening staff", "90"),
+    "11": ("Refusal to remove oversized avatar", "60"),
+    "12": ("Identifiable Zoophile", "perm"),
+    "13": ("Underage player", "perm"),
+    "14": ("Identifiable grooming activity", "perm"),
+    "15": ("Avatar/Mic Abuse (Audio, Particle, and/or Shader abuse)", "90"),
+    "16": ("Abuse of ticketing system", "60"),
+    "17": ("Death threats", "perm"),
+    "18": ("BOS guest in world", "60"),
+    "19": ("Using an alt account whilst on BOS", "60"),
+    "20": ("Unwanted advances towards guest", "60"),
+    "21": ("Client bypassed the EAC system (Client use)", "perm"),
+    "22": ("Anti Furry Hate", "90"),
+    "23": ("World Raid", "90"),
+    "24": ("Avatar ripping", "90"),
+    "25": ("Overly intoxicated/High", "60"),
+    "26": ("Sexism", "60"),
+    "27": ("Disrespect surrounding suicide", "60"),
+    "28": ("Bad user bio, username, and/or representing/affiliated groups", "21"),
+    "29": ("Bad or Inappropriate illustrations (Includes VRChat)", "60"),
+    "30": ("Staff abusing their position", "perm"),
+    "31": ("Black listed in lobby", "60"),
+    "32": ("User spamming portal in world", "60"),
+    "33": ("User taking over event issue", "60"),
+    "34": ("Other community conflict issue", "21"),
+    "35": ("User causing a disturbance or being overly annoying", "21"),
+    "36": ("User in a blacklisted avatar and refusing to remove it", "60"),
+    "37": ("Reports made but user blocked / unreachable", "60"),
+    "38": ("Sovereign user (persistent arguing / scene causing)", "90"),
+    "39": ("Crasher avatar", "90"),
+    "40": ("Poaching / Advertising group or product", "60"),
+}
+_DURATION_RANK = {"perm": 99, "90": 9, "60": 6, "30": 3, "21": 2, "14": 1, "7": 0}
+
+def parse_infraction_codes(text: str):
+    """Extract valid infraction codes from free text. Returns (matched dict, invalid list)."""
+    import re
+    matched, invalid = {}, []
+    for tok in re.findall(r"\d+", text or ""):
+        code = tok.zfill(2) if len(tok) <= 2 else tok
+        if code in INFRACTIONS:
+            matched[code] = INFRACTIONS[code]
+        elif tok not in invalid and len(tok) <= 2:
+            invalid.append(tok)
+    return matched, invalid
+
+def auto_ban_duration(matched: dict):
+    """Return (days_or_None, duration_key, label) for the highest-severity matched infraction."""
+    best_key = max((v[1] for v in matched.values()), key=lambda k: _DURATION_RANK[k])
+    days = BAN_DURATION_DAYS[best_key]
+    return days, best_key, BAN_DURATION_LABELS[best_key]
+
+class BanReasonModal(discord.ui.Modal, title="Ban — Infractions & Notes"):
+    infractions = discord.ui.TextInput(
+        label="Infraction codes (e.g. 05, 17)",
+        style=discord.TextStyle.short,
+        placeholder="comma-separated codes from /infractions — at least 2 recommended",
+        max_length=200,
         required=True,
     )
+    notes = discord.ui.TextInput(
+        label="Notes / evidence (optional)",
+        style=discord.TextStyle.long,
+        placeholder="extra context for the ban record...",
+        max_length=500,
+        required=False,
+    )
 
-    def __init__(self, target_id: int, target_name: str, days: int, vrc_name: str,
+    def __init__(self, target_id: int, target_name: str, duration_key: str, vrc_name: str,
                  banned_by_id: int, banned_by_name: str):
         super().__init__()
         self.target_id = target_id
         self.target_name = target_name
-        self.days = days
+        self.duration_key = duration_key
         self.vrc_name = vrc_name
         self.banned_by_id = banned_by_id
         self.banned_by_name = banned_by_name
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        reason = str(self.reason)
-        expires_at = int(datetime.now(timezone.utc).timestamp()) + self.days * 86400
-        expires_str = datetime.fromtimestamp(expires_at, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+        matched, invalid = parse_infraction_codes(str(self.infractions))
+        if not matched:
+            await interaction.followup.send(
+                "❌ No valid infraction codes found. Use codes 01–40 (see `/infractions`)."
+                + (f" Ignored: {', '.join(invalid)}" if invalid else ""),
+                ephemeral=True)
+            return
+
+        # Resolve duration: explicit choice, or auto = highest severity among codes
+        if self.duration_key == "auto":
+            days, dur_key, dur_label = auto_ban_duration(matched)
+            auto_note = f"auto → {dur_label} (highest severity code)"
+        else:
+            dur_key = self.duration_key
+            days = BAN_DURATION_DAYS[dur_key]
+            dur_label = BAN_DURATION_LABELS[dur_key]
+            auto_note = "manual override"
+
+        code_list = ", ".join(f"{c} {matched[c][0]}" for c in sorted(matched))
+        notes = str(self.notes).strip()
+        reason = code_list + (f" — {notes}" if notes else "")
+
+        expires_at = PERMANENT_TS if days is None else int(datetime.now(timezone.utc).timestamp()) + days * 86400
+        expires_str = "Never (permanent)" if days is None else \
+            datetime.fromtimestamp(expires_at, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
         # Resolve VRChat identity: explicit name first, else fuzzy-match the Discord name
         vrc_user_id, vrc_display = "", ""
@@ -1129,7 +1232,7 @@ class BanReasonModal(discord.ui.Modal, title="Ban Reason"):
         try:
             await interaction.guild.ban(
                 discord.Object(id=self.target_id),
-                reason=f"[{BOT_NAME}] {reason} ({self.days} days)",
+                reason=f"[{BOT_NAME}] {code_list} ({dur_label})",
                 delete_message_seconds=86400,
             )
             results.append("✅ Discord server ban")
@@ -1140,7 +1243,7 @@ class BanReasonModal(discord.ui.Modal, title="Ban Reason"):
         except Exception as e:
             results.append(f"❌ Discord ban error: {e}")
 
-        # 2. VRChat group ban (all configured groups)
+        # 2. VRChat group ban (all configured groups; lifted by expiry sweep unless permanent)
         if vrc_user_id:
             for g in VRCHAT_GROUPS:
                 try:
@@ -1157,39 +1260,59 @@ class BanReasonModal(discord.ui.Modal, title="Ban Reason"):
             discord_name=self.target_name,
             reason=reason,
             banned_by=self.banned_by_name,
-            days=self.days,
+            days=days,
             vrc_user_id=vrc_user_id,
             vrc_name=vrc_display,
         )
 
         embed = discord.Embed(
-            title=f"🔨 {self.target_name} banned for {self.days} days",
+            title=f"🔨 {self.target_name} banned — {dur_label}",
             description="\n".join(results),
             color=discord.Color.dark_red(),
         )
-        embed.add_field(name="📋 Reason", value=reason, inline=False)
-        embed.add_field(name="⏳ Expires", value=expires_str, inline=True)
+        embed.add_field(name="📋 Infractions", value=code_list[:1024], inline=False)
+        if invalid:
+            embed.add_field(name="⚠️ Ignored codes", value=", ".join(invalid), inline=True)
+        embed.add_field(name="⏳ Duration", value=f"{dur_label} ({auto_note})", inline=True)
+        embed.add_field(name="⏱️ Expires", value=expires_str, inline=True)
         embed.add_field(name="🛡️ Issued by", value=self.banned_by_name, inline=True)
         if vrc_display:
             embed.add_field(name="🕶️ VRChat", value=f"{vrc_display} (`{vrc_user_id}`)", inline=False)
-        embed.set_footer(text=f"{BOT_NAME} moderation • /unban for early release")
+        embed.set_footer(text=f"{BOT_NAME} moderation • /unban for early release • /infractions for ruleset")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-@bot.tree.command(name="ban", description=f"Ban a member from this server and the VRChat group for a set duration.")
+@bot.tree.command(name="infractions", description=f"View the {BOT_NAME} infraction ruleset and recommended ban durations.")
+@authorized_only()
+async def infractions_list(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    tiers = {"perm": "⛔ Permanent", "90": "3 months", "60": "2 months",
+             "30": "1 month", "21": "3 weeks", "14": "2 weeks", "7": "1 week"}
+    groups = {k: [] for k in tiers}
+    for code in sorted(INFRACTIONS):
+        groups[INFRACTIONS[code][1]].append(f"`{code}` {INFRACTIONS[code][0]}")
+    embed = discord.Embed(title="📜 Infraction Ruleset", color=discord.Color.dark_red())
+    embed.description = "Ban duration auto-selects the **highest severity** matched code."
+    for key, title in tiers.items():
+        if groups[key]:
+            embed.add_field(name=f"{title} ({len(groups[key])})", value="\n".join(groups[key])[:1024], inline=False)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+@bot.tree.command(name="ban", description=f"Ban a member from this server and the VRChat group. Duration auto-set from infraction codes.")
 @app_commands.checks.has_permissions(ban_members=True)
 @authorized_only()
 @app_commands.describe(
     member="Member to ban",
-    duration="How long the ban lasts",
+    duration="Auto uses the highest-severity infraction code; or pick a fixed duration",
     vrc_name="VRChat display name (auto-matched from Discord name if blank)",
 )
 @app_commands.choices(duration=BAN_DURATION_CHOICES)
-async def ban_member(interaction: discord.Interaction, member: discord.Member, duration: int, vrc_name: str = ""):
+async def ban_member(interaction: discord.Interaction, member: discord.Member,
+                     duration: str = "auto", vrc_name: str = ""):
     await interaction.response.send_modal(
         BanReasonModal(
             target_id=member.id,
             target_name=member.display_name,
-            days=duration,
+            duration_key=duration,
             vrc_name=vrc_name.strip(),
             banned_by_id=interaction.user.id,
             banned_by_name=interaction.user.display_name,
