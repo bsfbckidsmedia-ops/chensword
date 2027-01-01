@@ -181,6 +181,18 @@ def init_db():
             status TEXT DEFAULT 'pending'
         )
     ''')
+    # 10. Warnings ledger (each logged warning = 1 escalation point toward bans)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS warnings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            discord_id TEXT,
+            discord_name TEXT,
+            infraction_codes TEXT,
+            reason TEXT,
+            issued_by TEXT,
+            created_at TEXT
+        )
+    ''')
     # Migrate older vrc_members tables missing engagement columns
     vrc_cols = {row[1] for row in cursor.execute("PRAGMA table_info(vrc_members)")}
     for col, col_type in [
@@ -411,6 +423,40 @@ def dismiss_pending_ban(ban_id: int):
     cursor.execute("UPDATE pending_bans SET status = 'dismissed' WHERE id = ?", (ban_id,))
     conn.commit()
     conn.close()
+
+# ----------------- WARNINGS LEDGER -----------------
+def add_warning(discord_id: str, discord_name: str, codes: str, reason: str, issued_by: str) -> int:
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    cursor.execute('''
+        INSERT INTO warnings (discord_id, discord_name, infraction_codes, reason, issued_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+    ''', (str(discord_id), discord_name, codes, reason, str(issued_by), now))
+    wid = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return wid
+
+def count_warnings(discord_id) -> int:
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('SELECT COUNT(*) FROM warnings WHERE discord_id = ?', (str(discord_id),))
+    n = cursor.fetchone()[0]
+    conn.close()
+    return n
+
+def get_warnings(discord_id, limit: int = 15):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT id, discord_name, infraction_codes, reason, issued_by, created_at
+        FROM warnings WHERE discord_id = ? ORDER BY id DESC LIMIT ?
+    ''', (str(discord_id), limit))
+    rows = cursor.fetchall()
+    conn.close()
+    keys = ["id", "discord_name", "infraction_codes", "reason", "issued_by", "created_at"]
+    return [dict(zip(keys, r)) for r in rows]
 
 def find_vrc_member_by_name(query: str):
     """Best-effort match of a Discord display name against the VRChat roster cache."""
@@ -1225,10 +1271,10 @@ def parse_infraction_codes(text: str):
             invalid.append(tok)
     return matched, invalid
 
-def recommend_ban(matched: dict, prior_bans: int):
-    """Escalation ladder: 1 point per infraction code + 1 per prior ban.
+def recommend_ban(matched: dict, prior_bans: int, prior_warnings: int = 0):
+    """Escalation ladder: 1 point per infraction code + 1 per prior ban + 1 per logged warning.
     Returns (days_or_None, duration_key, label, reasoning_lines)."""
-    points = len(matched) + prior_bans
+    points = len(matched) + prior_bans + prior_warnings
     perm_reasons = []
     if any(c in PERMANENT_CODES for c in matched):
         perm_reasons.append("hacking/client-integrity infraction (code 21)")
@@ -1245,6 +1291,7 @@ def recommend_ban(matched: dict, prior_bans: int):
     lines = [
         f"• {len(matched)} infraction code(s): {', '.join(sorted(matched))}",
         f"• {prior_bans} prior ban record(s) on file",
+        f"• {prior_warnings} logged warning(s) on file",
         f"• Total: {points} point(s) → recommended **{label}**",
     ]
     for r in perm_reasons:
@@ -1288,7 +1335,8 @@ class BanReasonModal(discord.ui.Modal, title="Ban — Infractions & Notes"):
             return
 
         prior = count_prior_bans(self.target_id)
-        days, auto_key, auto_label, reasoning = recommend_ban(matched, prior)
+        prior_warns = count_warnings(self.target_id)
+        days, auto_key, auto_label, reasoning = recommend_ban(matched, prior, prior_warns)
 
         # Manual override beats the ladder, but auto recommendation is still shown
         if self.duration_key == "auto":
@@ -1303,7 +1351,7 @@ class BanReasonModal(discord.ui.Modal, title="Ban — Infractions & Notes"):
         code_list = ", ".join(f"{c} {matched[c]}" for c in sorted(matched))
         notes = str(self.notes).strip()
         reason = code_list + (f" — {notes}" if notes else "")
-        points = len(matched) + prior
+        points = len(matched) + prior + prior_warns
 
         # Resolve VRChat identity now so the confirm view carries it
         vrc_user_id, vrc_display = "", ""
@@ -1449,7 +1497,8 @@ async def infractions_list(interaction: discord.Interaction):
     def col(cs):
         return "\n".join(f"`{c}` {INFRACTIONS[c]}" for c in cs)
     embed = discord.Embed(title="📜 Infraction Ruleset (01–40)", color=discord.Color.dark_red())
-    embed.description = ("Duration is **count-driven**: 1 pt per infraction code + 1 pt per prior ban. "
+    embed.description = ("Duration is **count-driven**: 1 pt per infraction code + 1 pt per prior ban "
+                         "+ 1 pt per logged warning (`/warn`). "
                          "Ladder: 1w → 2w → 3w → 1mo → 2mo → 3mo suspension → Permanent "
                          f"(perm at {MAX_POINTS}+ pts or hacking codes).")
     embed.add_field(name="Codes 01–20", value=col(codes[:half])[:1024], inline=True)
@@ -1506,6 +1555,63 @@ async def ban_queue(interaction: discord.Interaction):
 async def ban_queue_dismiss(interaction: discord.Interaction, request_id: int):
     dismiss_pending_ban(request_id)
     await interaction.response.send_message(f"🗑️ Pending ban request **#{request_id}** dismissed.", ephemeral=True)
+
+@bot.tree.command(name="warn", description=f"Log a formal warning for a member. Each warning counts toward future ban escalation.")
+@app_commands.checks.has_permissions(moderate_members=True)
+@authorized_only()
+@app_commands.describe(
+    member="Member to warn",
+    infractions="Infraction codes, comma-separated (e.g. 05, 17) — optional if reason given",
+    reason="Free-text reason if no infraction codes apply",
+)
+async def warn_member(interaction: discord.Interaction, member: discord.Member,
+                      infractions: str = "", reason: str = ""):
+    await interaction.response.defer(ephemeral=True)
+    matched, invalid = parse_infraction_codes(infractions)
+    if not matched and not reason.strip():
+        await interaction.followup.send(
+            "❌ Provide infraction codes (see `/infractions`) or a reason.", ephemeral=True)
+        return
+    code_list = ", ".join(f"{c} {matched[c]}" for c in sorted(matched))
+    full_reason = code_list + ((f" — {reason.strip()}" if reason.strip() else "") if matched
+                               else reason.strip())
+    wid = add_warning(member.id, member.display_name, ", ".join(sorted(matched)),
+                      full_reason, interaction.user.display_name)
+    total = count_warnings(member.id)
+    embed = discord.Embed(
+        title=f"⚠️ Warning #{wid} logged — {member.display_name}",
+        color=discord.Color.gold(),
+    )
+    embed.add_field(name="📋 Infraction(s)", value=code_list or "—", inline=False)
+    if reason.strip():
+        embed.add_field(name="📝 Reason", value=reason.strip()[:1024], inline=False)
+    embed.add_field(name="📊 Warnings on file", value=str(total), inline=True)
+    embed.add_field(name="🛡️ Issued by", value=interaction.user.display_name, inline=True)
+    embed.set_footer(text=f"Each warning = +1 escalation point toward suspension ({BOT_NAME})")
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="warnings", description=f"View a member's logged warning history.")
+@authorized_only()
+@app_commands.describe(member="Member to inspect")
+async def warnings_list(interaction: discord.Interaction, member: discord.Member):
+    await interaction.response.defer(ephemeral=True)
+    warns = get_warnings(member.id)
+    if not warns:
+        await interaction.followup.send(f"✅ **{member.display_name}** has no logged warnings.", ephemeral=True)
+        return
+    lines = []
+    for w in warns:
+        detail = w["infraction_codes"] or w["reason"] or "—"
+        lines.append(f"**#{w['id']}** {w['created_at']} — {detail[:120]} • by {w['issued_by']}")
+    embed = discord.Embed(
+        title=f"⚠️ Warnings — {member.display_name} ({len(warns)} total)",
+        description="\n".join(lines)[:4000],
+        color=discord.Color.gold(),
+    )
+    embed.set_footer(text=f"{BOT_NAME} • warnings count as +1 escalation point each toward bans")
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
 
 @bot.tree.command(name="unban", description=f"Lift an active {BOT_NAME} ban early (Discord + VRChat).")
 @app_commands.checks.has_permissions(ban_members=True)
