@@ -181,7 +181,7 @@ def init_db():
             status TEXT DEFAULT 'pending'
         )
     ''')
-    # 10. Warnings ledger (each logged warning = 1 escalation point toward bans)
+    # 10. Warnings ledger (context for ban reviews)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS warnings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1192,8 +1192,7 @@ async def shutdown(interaction: discord.Interaction):
     await bot.close()
 
 # ----------------- MODERATION COMMANDS -----------------
-# Escalation ladder — rung = points-1, minimum is always 1 week.
-# points = (# infraction codes) + (# prior ban records on the user).
+# Duration ladder for manual overrides; 'auto' = highest-severity infraction recommendation.
 BAN_LADDER = [
     ("7",    "1 week"),
     ("14",   "2 weeks"),
@@ -1206,61 +1205,61 @@ BAN_LADDER = [
 BAN_DURATION_DAYS = {"7": 7, "14": 14, "21": 21, "30": 30, "60": 60, "90": 90, "perm": None}
 BAN_DURATION_LABELS = dict(BAN_LADDER)
 BAN_DURATION_CHOICES = [
-    app_commands.Choice(name="Auto — escalation ladder from infraction count", value="auto"),
+    app_commands.Choice(name="Auto — highest-severity infraction recommendation", value="auto"),
     *[app_commands.Choice(name=lbl, value=k) for k, lbl in BAN_LADDER],
 ]
 PERMANENT_TS = 253402300799  # 9999-12-31 sentinel — permanent bans never hit the expiry sweep
 
-MAX_POINTS = 7            # points needed for permanent via infraction volume
-PERMANENT_CODES = {"21"}  # hacking / client-integrity infractions -> instant permanent
-# Add codes here (e.g. "06", "13", "14", "17") for zero-tolerance permanent bans.
+_DURATION_RANK = {"perm": 99, "90": 9, "60": 6, "30": 3, "21": 2, "14": 1, "7": 0}
 
-# Ruleset: infraction code -> label (duration is count-driven, not per-rule)
+# Ruleset: infraction code -> (label, recommended duration key).
+# "perm" is reserved for hacking/client-integrity infractions only —
+# everything else tops out at 3 months suspension; staff may override manually.
 INFRACTIONS = {
-    "01": "General harassing of guests",
-    "02": "Non PG-13 acts in public world",
-    "03": "Offensive avatars",
-    "04": "LGBT+ Hate/Discrimination",
-    "05": "Racism",
-    "06": "Threatening or engaging in Doxing activities",
-    "07": "Impersonating a staff member",
-    "08": "Threatening crashing events",
-    "09": "Engaging in a crashing activity/being part of it",
-    "10": "Threatening staff",
-    "11": "Refusal to remove oversized avatar",
-    "12": "Identifiable Zoophile",
-    "13": "Underage player",
-    "14": "Identifiable grooming activity",
-    "15": "Avatar/Mic Abuse (Audio, Particle, and/or Shader abuse)",
-    "16": "Abuse of ticketing system",
-    "17": "Death threats",
-    "18": "BOS guest in world",
-    "19": "Using an alt account whilst on BOS",
-    "20": "Unwanted advances towards guest",
-    "21": "Client bypassed the EAC system (Client use)",
-    "22": "Anti Furry Hate",
-    "23": "World Raid",
-    "24": "Avatar ripping",
-    "25": "Overly intoxicated/High",
-    "26": "Sexism",
-    "27": "Disrespect surrounding suicide",
-    "28": "Bad user bio, username, and/or representing/affiliated groups",
-    "29": "Bad or Inappropriate illustrations (Includes VRChat)",
-    "30": "Staff abusing their position",
-    "31": "Black listed in lobby",
-    "32": "User spamming portal in world",
-    "33": "User taking over event issue",
-    "34": "Other community conflict issue",
-    "35": "User causing a disturbance or being overly annoying",
-    "36": "User in a blacklisted avatar and refusing to remove it",
-    "37": "Reports made but user blocked / unreachable",
-    "38": "Sovereign user (persistent arguing / scene causing)",
-    "39": "Crasher avatar",
-    "40": "Poaching / Advertising group or product",
+    "01": ("General harassing of guests", "21"),
+    "02": ("Non PG-13 acts in public world", "60"),
+    "03": ("Offensive avatars", "21"),
+    "04": ("LGBT+ Hate/Discrimination", "90"),
+    "05": ("Racism", "90"),
+    "06": ("Threatening or engaging in Doxing activities", "90"),
+    "07": ("Impersonating a staff member", "60"),
+    "08": ("Threatening crashing events", "60"),
+    "09": ("Engaging in a crashing activity/being part of it", "60"),
+    "10": ("Threatening staff", "90"),
+    "11": ("Refusal to remove oversized avatar", "60"),
+    "12": ("Identifiable Zoophile", "90"),
+    "13": ("Underage player", "90"),
+    "14": ("Identifiable grooming activity", "90"),
+    "15": ("Avatar/Mic Abuse (Audio, Particle, and/or Shader abuse)", "90"),
+    "16": ("Abuse of ticketing system", "60"),
+    "17": ("Death threats", "90"),
+    "18": ("BOS guest in world", "60"),
+    "19": ("Using an alt account whilst on BOS", "60"),
+    "20": ("Unwanted advances towards guest", "60"),
+    "21": ("Client bypassed the EAC system (Client use)", "perm"),
+    "22": ("Anti Furry Hate", "90"),
+    "23": ("World Raid", "90"),
+    "24": ("Avatar ripping", "90"),
+    "25": ("Overly intoxicated/High", "60"),
+    "26": ("Sexism", "60"),
+    "27": ("Disrespect surrounding suicide", "60"),
+    "28": ("Bad user bio, username, and/or representing/affiliated groups", "21"),
+    "29": ("Bad or Inappropriate illustrations (Includes VRChat)", "60"),
+    "30": ("Staff abusing their position", "90"),
+    "31": ("Black listed in lobby", "60"),
+    "32": ("User spamming portal in world", "60"),
+    "33": ("User taking over event issue", "60"),
+    "34": ("Other community conflict issue", "21"),
+    "35": ("User causing a disturbance or being overly annoying", "21"),
+    "36": ("User in a blacklisted avatar and refusing to remove it", "60"),
+    "37": ("Reports made but user blocked / unreachable", "60"),
+    "38": ("Sovereign user (persistent arguing / scene causing)", "90"),
+    "39": ("Crasher avatar", "90"),
+    "40": ("Poaching / Advertising group or product", "60"),
 }
 
 def parse_infraction_codes(text: str):
-    """Extract valid infraction codes from free text. Returns ({code: label}, [invalid])."""
+    """Extract valid infraction codes from free text. Returns ({code: (label, duration_key)}, [invalid])."""
     import re
     matched, invalid = {}, []
     for tok in re.findall(r"\d+", text or ""):
@@ -1271,32 +1270,22 @@ def parse_infraction_codes(text: str):
             invalid.append(tok)
     return matched, invalid
 
-def recommend_ban(matched: dict, prior_bans: int, prior_warnings: int = 0):
-    """Escalation ladder: 1 point per infraction code + 1 per prior ban + 1 per logged warning.
+def recommend_ban(matched: dict, prior_bans: int = 0, prior_warnings: int = 0):
+    """Recommendation = highest-severity duration among matched infractions.
+    Prior bans/warnings are shown as context only — staff make the final call.
     Returns (days_or_None, duration_key, label, reasoning_lines)."""
-    points = len(matched) + prior_bans + prior_warnings
-    perm_reasons = []
-    if any(c in PERMANENT_CODES for c in matched):
-        perm_reasons.append("hacking/client-integrity infraction (code 21)")
-    if points >= MAX_POINTS:
-        perm_reasons.append(f"maximum infraction threshold reached ({points} pts)")
+    best_key = max((v[1] for v in matched.values()), key=lambda k: _DURATION_RANK[k])
+    days = BAN_DURATION_DAYS[best_key]
+    label = BAN_DURATION_LABELS[best_key]
 
-    if perm_reasons:
-        days, key, label = None, "perm", BAN_DURATION_LABELS["perm"]
-    else:
-        # points 1..6 -> ladder[0..5] (1 week .. 3 months suspension); >=7 already permanent
-        key = BAN_LADDER[points - 1][0]
-        days, label = BAN_DURATION_DAYS[key], BAN_DURATION_LABELS[key]
-
-    lines = [
-        f"• {len(matched)} infraction code(s): {', '.join(sorted(matched))}",
-        f"• {prior_bans} prior ban record(s) on file",
-        f"• {prior_warnings} logged warning(s) on file",
-        f"• Total: {points} point(s) → recommended **{label}**",
-    ]
-    for r in perm_reasons:
-        lines.append(f"• ⛔ Permanent trigger: {r}")
-    return days, key, label, lines
+    lines = [f"• {len(matched)} infraction code(s): {', '.join(sorted(matched))}"]
+    for c in sorted(matched):
+        lbl, dk = matched[c]
+        lines.append(f"  └ `{c}` {lbl} → recommends **{BAN_DURATION_LABELS[dk]}**")
+    lines.append(f"• Highest severity: **{label}**")
+    if prior_bans or prior_warnings:
+        lines.append(f"• Context (not scored): {prior_bans} prior ban(s), {prior_warnings} warning(s) on file")
+    return days, best_key, label, lines
 
 class BanReasonModal(discord.ui.Modal, title="Ban — Infractions & Notes"):
     infractions = discord.ui.TextInput(
@@ -1341,17 +1330,17 @@ class BanReasonModal(discord.ui.Modal, title="Ban — Infractions & Notes"):
         # Manual override beats the ladder, but auto recommendation is still shown
         if self.duration_key == "auto":
             dur_key, dur_label, dur_days = auto_key, auto_label, days
-            mode_line = "Auto (escalation ladder)"
+            mode_line = "Auto (highest-severity recommendation)"
         else:
             dur_key = self.duration_key
             dur_days = BAN_DURATION_DAYS[dur_key]
             dur_label = BAN_DURATION_LABELS[dur_key]
             mode_line = f"Manual override (auto would be: {auto_label})"
 
-        code_list = ", ".join(f"{c} {matched[c]}" for c in sorted(matched))
+        code_list = ", ".join(f"{c} {matched[c][0]}" for c in sorted(matched))
         notes = str(self.notes).strip()
         reason = code_list + (f" — {notes}" if notes else "")
-        points = len(matched) + prior + prior_warns
+        points = len(matched)  # codes only — priors are context, not scored
 
         # Resolve VRChat identity now so the confirm view carries it
         vrc_user_id, vrc_display = "", ""
@@ -1429,7 +1418,7 @@ class BanConfirmView(discord.ui.View):
         await interaction.response.edit_message(
             embed=discord.Embed(
                 title=f"📋 Ban queued for review — {p['target_name']}",
-                description=f"Request **#{pid}** recorded ({p['dur_label']}, {p['points']} pts). "
+                description=f"Request **#{pid}** recorded ({p['dur_label']}, {p['points']} codes). "
                             "Staff can review via `/ban-queue`.",
                 color=discord.Color.blurple()),
             view=self)
@@ -1492,26 +1481,27 @@ async def execute_ban(interaction: discord.Interaction, p: dict):
 @authorized_only()
 async def infractions_list(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
-    codes = sorted(INFRACTIONS)
-    half = (len(codes) + 1) // 2
-    def col(cs):
-        return "\n".join(f"`{c}` {INFRACTIONS[c]}" for c in cs)
+    tiers = [("perm", "⛔ Permanent (hacking/client integrity)"), ("90", "3 months suspension"),
+             ("60", "2 months"), ("30", "1 month"), ("21", "3 weeks"), ("14", "2 weeks"), ("7", "1 week")]
+    groups = {k: [] for k, _ in tiers}
+    for code in sorted(INFRACTIONS):
+        groups[INFRACTIONS[code][1]].append(f"`{code}` {INFRACTIONS[code][0]}")
     embed = discord.Embed(title="📜 Infraction Ruleset (01–40)", color=discord.Color.dark_red())
-    embed.description = ("Duration is **count-driven**: 1 pt per infraction code + 1 pt per prior ban "
-                         "+ 1 pt per logged warning (`/warn`). "
-                         "Ladder: 1w → 2w → 3w → 1mo → 2mo → 3mo suspension → Permanent "
-                         f"(perm at {MAX_POINTS}+ pts or hacking codes).")
-    embed.add_field(name="Codes 01–20", value=col(codes[:half])[:1024], inline=True)
-    embed.add_field(name="Codes 21–40", value=col(codes[half:])[:1024], inline=True)
+    embed.description = ("Each code carries a **recommended duration** — `/ban` auto mode picks the "
+                         "highest severity among the codes given. Staff always make the final call; "
+                         "prior bans (`/warnings`, ban history) are shown as context only.")
+    for key, title in tiers:
+        if groups[key]:
+            embed.add_field(name=f"{title} ({len(groups[key])})", value="\n".join(groups[key])[:1024], inline=False)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="ban", description=f"Ban a member from this server and the VRChat group. Duration auto-set by infraction escalation ladder.")
+@bot.tree.command(name="ban", description=f"Ban a member from this server and the VRChat group. Duration auto-recommended from infraction severity; staff choose final duration.")
 @app_commands.checks.has_permissions(ban_members=True)
 @authorized_only()
 @app_commands.describe(
     member="Member to ban",
-    duration="Auto uses the escalation ladder; or pick a fixed duration",
+    duration="Auto = highest-severity recommendation; or pick a fixed duration",
     vrc_name="VRChat display name (auto-matched from Discord name if blank)",
 )
 @app_commands.choices(duration=BAN_DURATION_CHOICES)
@@ -1540,7 +1530,7 @@ async def ban_queue(interaction: discord.Interaction):
     lines = []
     for b in pending[:20]:
         lines.append(f"**#{b['id']}** {b['discord_name']} — {b['duration_label']} "
-                     f"({b['points']} pts, codes: {b['infraction_codes']}) "
+                     f"({b['points']} codes: {b['infraction_codes']}) "
                      f"• by {b['requested_by']} • {b['created_at']}")
     embed = discord.Embed(title=f"📋 Pending Ban Reviews ({len(pending)})",
                           description="\n".join(lines)[:4000], color=discord.Color.blurple())
@@ -1556,7 +1546,7 @@ async def ban_queue_dismiss(interaction: discord.Interaction, request_id: int):
     dismiss_pending_ban(request_id)
     await interaction.response.send_message(f"🗑️ Pending ban request **#{request_id}** dismissed.", ephemeral=True)
 
-@bot.tree.command(name="warn", description=f"Log a formal warning for a member. Each warning counts toward future ban escalation.")
+@bot.tree.command(name="warn", description=f"Log a formal warning for a member (shown as context in ban reviews).")
 @app_commands.checks.has_permissions(moderate_members=True)
 @authorized_only()
 @app_commands.describe(
@@ -1572,7 +1562,7 @@ async def warn_member(interaction: discord.Interaction, member: discord.Member,
         await interaction.followup.send(
             "❌ Provide infraction codes (see `/infractions`) or a reason.", ephemeral=True)
         return
-    code_list = ", ".join(f"{c} {matched[c]}" for c in sorted(matched))
+    code_list = ", ".join(f"{c} {matched[c][0]}" for c in sorted(matched))
     full_reason = code_list + ((f" — {reason.strip()}" if reason.strip() else "") if matched
                                else reason.strip())
     wid = add_warning(member.id, member.display_name, ", ".join(sorted(matched)),
@@ -1587,7 +1577,7 @@ async def warn_member(interaction: discord.Interaction, member: discord.Member,
         embed.add_field(name="📝 Reason", value=reason.strip()[:1024], inline=False)
     embed.add_field(name="📊 Warnings on file", value=str(total), inline=True)
     embed.add_field(name="🛡️ Issued by", value=interaction.user.display_name, inline=True)
-    embed.set_footer(text=f"Each warning = +1 escalation point toward suspension ({BOT_NAME})")
+    embed.set_footer(text=f"Warnings are logged as context for ban reviews ({BOT_NAME})")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
@@ -1609,7 +1599,7 @@ async def warnings_list(interaction: discord.Interaction, member: discord.Member
         description="\n".join(lines)[:4000],
         color=discord.Color.gold(),
     )
-    embed.set_footer(text=f"{BOT_NAME} • warnings count as +1 escalation point each toward bans")
+    embed.set_footer(text=f"{BOT_NAME} • warnings are shown as context during ban reviews")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
